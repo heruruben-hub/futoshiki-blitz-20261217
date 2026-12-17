@@ -15,6 +15,10 @@ import sys
 # Per-size caches: peer lists and row/column units.
 _PEERS = {}
 _UNITS = {}
+# Keep-masks for inequality trimming, indexed by a bound value:
+# _ABOVE[v] keeps values > v, _BELOW[v] keeps values < v.
+_ABOVE = [-(1 << v) for v in range(64)]
+_BELOW = [(1 << (v - 1)) - 1 if v else 0 for v in range(64)]
 
 
 def _layout(n):
@@ -25,16 +29,21 @@ def _layout(n):
             for c in range(n):
                 ps = [r * n + j for j in range(n) if j != c]
                 ps += [i * n + c for i in range(n) if i != r]
-                peers.append(ps)
-        units = [[r * n + j for j in range(n)] for r in range(n)]
-        units += [[i * n + c for i in range(n)] for c in range(n)]
+                peers.append(tuple(ps))
+        units = [tuple(r * n + j for j in range(n)) for r in range(n)]
+        units += [tuple(i * n + c for i in range(n)) for c in range(n)]
         _PEERS[n] = peers
         _UNITS[n] = units
     return peers, _UNITS[n]
 
 
 def _propagate(dom, stack, peers, greater, smaller, full):
-    """Drain the queue of shrunk cells.  Return False on contradiction."""
+    """Drain the queue of shrunk cells.
+
+    Return False on contradiction, else the list of cells whose mask
+    shrank (with repeats), so callers can recheck only affected units.
+    """
+    changed = []
     inq = bytearray(len(dom))
     for i in stack:
         inq[i] = 1
@@ -51,49 +60,71 @@ def _propagate(dom, stack, peers, greater, smaller, full):
                     if not pm:
                         return False
                     dom[p] = pm
+                    changed.append(p)
                     if not inq[p]:
                         inq[p] = 1
                         stack.append(p)
-        # i < j: j must exceed i's minimum.
-        low = (m & -m).bit_length()  # smallest candidate value of i
-        if low > 1:
-            keep = full ^ ((1 << low) - 1)
-            for j in greater[i]:
-                jm = dom[j]
-                if jm & ~keep:
-                    jm &= keep
-                    if not jm:
-                        return False
-                    dom[j] = jm
-                    if not inq[j]:
-                        inq[j] = 1
-                        stack.append(j)
+        # i < j: j must exceed i's minimum.  Most cells have no
+        # inequality neighbours, so test the list before computing bounds.
+        gt = greater[i]
+        if gt:
+            low = (m & -m).bit_length()  # smallest candidate value of i
+            if low > 1:
+                keep = _ABOVE[low]
+                drop = ~keep
+                for j in gt:
+                    jm = dom[j]
+                    if jm & drop:
+                        jm &= keep
+                        if not jm:
+                            return False
+                        dom[j] = jm
+                        changed.append(j)
+                        if not inq[j]:
+                            inq[j] = 1
+                            stack.append(j)
         # j < i: j must stay below i's maximum.
-        high = m.bit_length()  # largest candidate value of i
-        if high:
-            keep = (1 << (high - 1)) - 1
-            for j in smaller[i]:
+        sm = smaller[i]
+        if sm:
+            keep = _BELOW[m.bit_length()]  # largest candidate value of i
+            drop = ~keep
+            for j in sm:
                 jm = dom[j]
-                if jm & ~keep:
+                if jm & drop:
                     jm &= keep
                     if not jm:
                         return False
                     dom[j] = jm
+                    changed.append(j)
                     if not inq[j]:
                         inq[j] = 1
                         stack.append(j)
-    return True
+    return changed
 
 
-def _hidden_singles(dom, units, peers, greater, smaller, full):
+def _hidden_singles(dom, units, peers, greater, smaller, full, changed):
     """Place values that fit in only one cell of a row/column.
 
-    Returns False on contradiction, True when no more can be placed
-    (propagation included), after applying every round found.
+    Only units containing a changed cell are scanned: a hidden single
+    (or a value fitting nowhere) can only appear where a mask shrank,
+    and every later round rescans the units its own placements and
+    propagation touched.  Returns False on contradiction, True when
+    no more can be placed (propagation included).
     """
+    n = len(units[0])
     while True:
+        todo = []
+        seen_unit = bytearray(2 * n)
+        for i in changed:
+            r, c = divmod(i, n)
+            if not seen_unit[r]:
+                seen_unit[r] = 1
+                todo.append(units[r])
+            if not seen_unit[n + c]:
+                seen_unit[n + c] = 1
+                todo.append(units[n + c])
         stack = []
-        for unit in units:
+        for unit in todo:
             once = 0
             twice = 0
             placed = 0
@@ -119,8 +150,10 @@ def _hidden_singles(dom, units, peers, greater, smaller, full):
                 return False  # some value fits nowhere in this unit
         if not stack:
             return True
-        if not _propagate(dom, stack, peers, greater, smaller, full):
+        changed = _propagate(dom, stack, peers, greater, smaller, full)
+        if changed is False:
             return False
+        changed += stack
 
 
 def _search(dom, peers, units, greater, smaller, full):
@@ -130,13 +163,14 @@ def _search(dom, peers, units, greater, smaller, full):
     best_m = 0
     best_k = 99
     for i, m in enumerate(dom):
-        k = m.bit_count()
-        if 1 < k < best_k:
-            best = i
-            best_m = m
-            best_k = k
-            if k == 2:
-                break
+        if m & (m - 1):  # undecided; singletons need no bit_count
+            k = m.bit_count()
+            if k < best_k:
+                best = i
+                best_m = m
+                best_k = k
+                if k == 2:
+                    break
     if best < 0:
         return dom
     m = best_m
@@ -145,8 +179,10 @@ def _search(dom, peers, units, greater, smaller, full):
         m ^= bit
         child = dom[:]
         child[best] = bit
-        if _propagate(child, [best], peers, greater, smaller, full) and \
-                _hidden_singles(child, units, peers, greater, smaller, full):
+        changed = _propagate(child, [best], peers, greater, smaller, full)
+        if changed is not False and _hidden_singles(
+                child, units, peers, greater, smaller, full,
+                changed + [best]):
             got = _search(child, peers, units, greater, smaller, full)
             if got is not None:
                 return got
@@ -160,18 +196,33 @@ def solve(n, givens, ineqs):
     full = (1 << n) - 1
     greater = [[] for _ in range(n * n)]
     smaller = [[] for _ in range(n * n)]
+    seed = []
+    seeded = bytearray(n * n)
     for a, b in ineqs:
         greater[a].append(b)
         smaller[b].append(a)
+        # Both endpoints are seeded below so inequality bounds propagate
+        # from the start, even where no given anchors the chain.
+        if not seeded[a]:
+            seeded[a] = 1
+            seed.append(a)
+        if not seeded[b]:
+            seeded[b] = 1
+            seed.append(b)
     dom = [full] * (n * n)
     for i, v in enumerate(givens):
         if v:
             dom[i] = 1 << (v - 1)
-    # Enqueue every cell so inequality bounds propagate from the start,
-    # even where no given anchors the chain.
-    if not _propagate(dom, list(range(n * n)), peers, greater, smaller, full):
+            if not seeded[i]:
+                seeded[i] = 1
+                seed.append(i)
+    # Only givens and inequality endpoints can shrink anything at first;
+    # every other cell still holds the full mask and would be a no-op.
+    changed = _propagate(dom, seed, peers, greater, smaller, full)
+    if changed is False:
         return None
-    if not _hidden_singles(dom, units, peers, greater, smaller, full):
+    if not _hidden_singles(dom, units, peers, greater, smaller, full,
+                            changed + seed):
         return None
     dom = _search(dom, peers, units, greater, smaller, full)
     return [m.bit_length() for m in dom]
